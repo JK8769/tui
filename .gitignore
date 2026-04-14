@@ -1,0 +1,38 @@
+# Nim
+nimcache/
+nimblecache/
+*.exe
+*.dll
+*.so
+*.dylib
+*.out
+
+# Build
+build/
+*.o
+*.a
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# nimble
+nimble.develop
+nimble.paths
+
+# Test binaries (no extension = compiled test)
+tests/test_arrow_keys
+tests/test_delete_bug
+tests/test_double_esc
+tests/test_engine_logic
+tests/test_paste
+tests/test_render
+tests/test_utf8
+tests/test_state.json
