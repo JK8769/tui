@@ -30,21 +30,24 @@ type EscapeSequence* = enum
     EscKey, Up, Down, Left, Right, Delete,
     PasteBegin, PasteEnd, AltEnter, DoubleEsc,
     Home, End, WordLeft, WordRight, PageUp, PageDown,
-    Mouse,
+    Mouse, CsiU, AltChar,
     F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12
 
 var mouseX*, mouseY*: int
 var mouseDown*: bool
 var mouseBtn*: int
 var mouseShift*, mouseCtrl*, mouseAlt*, mouseMotion*: bool
+var csiUCodepoint*: int   # Unicode codepoint from CSI u sequence
+var csiUModifiers*: int   # Modifier mask (1=shift, 2=alt, 4=ctrl, 8=super)
+var altCharBuf*: char     # Character after ESC for Alt+key combos
 
 
 type EchoMode* = enum
-  Raw, Cooked, Silent
+  Raw, Cooked, Silent, Masked
 
 const
-  EnableMouse* = ESC & CSI & "?1002h" & ESC & CSI & "?1006h"
-  DisableMouse* = ESC & CSI & "?1002l" & ESC & CSI & "?1006l"
+  EnableMouse* = ESC & CSI & "?1003h" & ESC & CSI & "?1006h"
+  DisableMouse* = ESC & CSI & "?1003l" & ESC & CSI & "?1006l"
   EnableBracketedPaste* = ESC & "[?2004h"
   DisableBracketedPaste* = ESC & "[?2004l"
   DisableLineWrap* = ESC & "[?7l"    
@@ -441,26 +444,30 @@ proc readEscSeq*(): EscapeSequence =
         of 60: # '<' - SGR Mouse Mode
             # Parse <ID;x;y[mM]
             var buf = ""
+            var isPress = false
             while true:
                 var c: char
                 if read(0, addr c, 1) <= 0: break
-                if c == 'm' or c == 'M': 
-                    mouseDown = (c == 'M')
+                if c == 'm' or c == 'M':
+                    isPress = (c == 'M')
                     break
                 buf.add c
-            
+
             let parts = buf.split(';')
             if parts.len >= 3:
                 try:
                     let btn = parseInt(parts[0])
                     mouseX = parseInt(parts[1])
                     mouseY = parseInt(parts[2])
-                    
+
                     mouseBtn = btn and 0b11000011 # Keep buttons 1-3 and wheel bits
                     mouseMotion = (btn and 32) != 0
                     mouseShift = (btn and 4) != 0
                     mouseAlt = (btn and 8) != 0
                     mouseCtrl = (btn and 16) != 0
+                    # Pure hover motion (no button) sends btn=35 (32+3), terminator 'M'
+                    # Don't treat that as mouseDown — only real clicks/drags are down
+                    mouseDown = isPress and not (mouseMotion and (btn and 3) == 3)
                     return Mouse
                 except:
                     return EscKey
@@ -575,12 +582,33 @@ proc readEscSeq*(): EscapeSequence =
             of 'S': return F4
             else: return EscKey
         else:
-            discard
+            # Generic CSI parameter sequence: ESC [ <digits;digits> <terminator>
+            # Handles CSI u (kitty keyboard protocol): ESC[codepoint;modifiersu
+            if c2 >= '0' and c2 <= '9':
+              var buf = $c2
+              for _ in 0..32:
+                var c: char
+                if read(0, addr c, 1) <= 0: break
+                buf.add c
+                if c == 'u' or c == '~' or (c >= 'A' and c <= 'Z'): break
+              if buf.endsWith("u"):
+                # CSI u: codepoint;modifiers u
+                let parts = buf[0..^2].split(';')
+                try:
+                  csiUCodepoint = parseInt(parts[0])
+                  csiUModifiers = if parts.len > 1: parseInt(parts[1]) - 1 else: 0
+                  return CsiU
+                except: discard
+            # else: swallow unknown sequence
     elif c1 == ENTER or c1 == NEWLINE:
         return AltEnter 
     elif c1 == ESC:
         return DoubleEsc
     elif c1 == 'b': return WordLeft
     elif c1 == 'f': return WordRight
+    elif c1.ord >= 32 and c1.ord < 127:
+        # Alt+printable char (ESC followed by printable ASCII)
+        altCharBuf = c1
+        return AltChar
     else:
         return EscKey

@@ -21,11 +21,32 @@ proc `*` *(s: string, n: uint): string =
     result.add(s)
 
 proc width*(rune: Rune): uint =
-    result = case rune.unicodeWidth():
-        of uwdtWide, uwdtFull: 2
-        else: 1
+    let cp = rune.int
+    # Variation selectors (FE00-FE0F) and zero-width joiners are 0-width
+    if cp >= 0xFE00 and cp <= 0xFE0F: return 0
+    if cp == 0x200D: return 0  # ZWJ
+    let uw = rune.unicodeWidth()
+    if uw in {uwdtWide, uwdtFull}: return 2
+    # Supplementary-plane emoji (U+10000+) are often neutral in Unicode
+    # but terminals render them as 2 cells wide
+    if cp >= 0x10000 and uw == uwdtNeutral: return 2
+    return 1
 
-template width*(runes: seq[Rune]): uint = (runes.foldl(a + b.width.int, 0)).uint
+proc width*(runes: seq[Rune]): uint =
+    ## Sequence width handling emoji presentation sequences (base + FE0F = 2 cells).
+    var i = 0
+    while i < runes.len:
+      let w = runes[i].width
+      if w == 0:
+        i += 1
+        continue
+      # FE0F after base char forces emoji presentation (2 cells wide)
+      if i + 1 < runes.len and runes[i + 1].int == 0xFE0F:
+        result += max(w, 2)
+        i += 2  # skip FE0F
+      else:
+        result += w
+        i += 1
 
 proc width*(runes: seq[Rune], rs: uint): uint =
     if runes.len.uint <= rs: return 0

@@ -25,6 +25,10 @@ const
 
 
 const
+  Subscripts* = ["₀", "₁", "₂", "₃", "₄", "₅", "₆", "₇", "₈", "₉", "₁₀", "₁₁", "₁₂"]
+  FnKey* = "🅵"
+
+const
   CheckMark1* = "✔"
   CheckMark0* = "✘"
 

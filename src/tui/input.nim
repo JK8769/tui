@@ -2,7 +2,7 @@
 # Imports
 ################################
 
-import strutils, sequtils, logging
+import strutils, sequtils
 import unicode, terminal
 import ./conf, ./text, ./keys, ./terms, ./runes, ./events, ./component, ./canvas, ./colors, ./theme, times, ./signals
 
@@ -25,6 +25,18 @@ type Response* = object
   of None:
     discard
 
+type
+  HubAlign* = enum
+    haLeft, haRight
+
+  HubItem* = object
+    text*: string
+    fg*: TuiColor
+    styles*: set[Style]
+    align*: HubAlign
+    id*: string
+    onClick*: proc() {.closure, gcsafe.}
+
 type InputWidget* = ref object of Component
     mode*: EchoMode
     inputMode*: InputMode
@@ -40,7 +52,13 @@ type InputWidget* = ref object of Component
     modeTagA*, modeTagB*: string
     scrollY*: int
     rightHint*: TString
-    
+    maskChar*: string # Character shown in Masked mode (default "●")
+
+    # Hub bar (optional row inside the input box)
+    hubItems*: seq[HubItem]
+    hubVisible*: bool
+    hubClickRanges*: seq[tuple[x1, x2: int, id: string]] # Computed during render
+
     # Signals
     onContentChange*: Signal[int]
 
@@ -77,19 +95,20 @@ proc newInputWidget*(
     let buffer = newTexts(bWidth)
     
     result = InputWidget(
-      header_raw: header, 
-      footer: footer, 
-      ps: ps, 
-      mode: mode, 
-      inputMode: inputMode, 
-      mx: actualMx, 
-      px: px, 
-      buffer: buffer, 
-      lastEscTime: 0.0, 
+      header_raw: header,
+      footer: footer,
+      ps: ps,
+      mode: mode,
+      inputMode: inputMode,
+      mx: actualMx,
+      px: px,
+      buffer: buffer,
+      lastEscTime: 0.0,
       readProc: readProc,
       noBorders: noBorders,
       modeTagA: modeTagA,
       modeTagB: modeTagB,
+      maskChar: "●",
       onContentChange: newSignal(0)
     )
     
@@ -207,6 +226,69 @@ proc drawFooterCanvas*(p: InputWidget, canvas: var Canvas, offset: uint = 5) =
     x += canvas.drawString(x, y, cr, p.borderColor)
     discard canvas.drawString(x, y, mr, p.borderColor)
 
+proc drawHubCanvas*(p: InputWidget, canvas: var Canvas) =
+    ## Render the hub bar as the last content row inside the input box (no separator).
+    ## Layout matches drawLineCanvas: margin │ px.l │ buffer.width │ px.r │ margin
+    if not p.hubVisible or p.hubItems.len == 0: return
+
+    let y = p.bounds.y + p.bounds.h - 2 # Row just above the footer
+    var x = p.bounds.x
+
+    # Left margin
+    x += canvas.drawString(x, y, " " * p.mx.l, p.borderColor)
+    # Left border
+    if not p.noBorders or p.isFocused:
+      x += canvas.drawString(x, y, $BORDER[0], p.borderColor)
+    else:
+      x += canvas.drawString(x, y, " ")
+    # Left padding
+    x += canvas.drawString(x, y, " " * p.px.l)
+
+    # Content area = buffer.width (same as text lines)
+    let contentX = x
+    let contentW = p.buffer.width.int
+
+    # Fill content area with spaces
+    discard canvas.drawString(contentX, y, " ".repeat(contentW))
+
+    # Collect left-aligned and right-aligned items
+    var leftItems, rightItems: seq[HubItem]
+    for item in p.hubItems:
+      if item.align == haLeft: leftItems.add(item)
+      else: rightItems.add(item)
+
+    # Track click ranges
+    p.hubClickRanges.setLen(0)
+
+    # Draw left-aligned items from left edge of content area
+    var lx = contentX
+    for item in leftItems:
+      let w = canvas.drawString(lx, y, item.text, item.fg, colorDefault(), item.styles)
+      p.hubClickRanges.add((x1: lx, x2: lx + w - 1, id: item.id))
+      lx += w + 1
+
+    # Draw right-aligned items from right edge of content area
+    var rx = contentX + contentW
+    for i in countdown(rightItems.len - 1, 0):
+      let item = rightItems[i]
+      let tw = item.text.toRunes.width.int
+      let drawX = rx - tw
+      discard canvas.drawString(drawX, y, item.text, item.fg, colorDefault(), item.styles)
+      p.hubClickRanges.add((x1: drawX, x2: drawX + tw - 1, id: item.id))
+      rx = drawX - 1
+
+    x = contentX + contentW
+
+    # Right padding
+    x += canvas.drawString(x, y, " " * p.px.r)
+    # Right border
+    if not p.noBorders or p.isFocused:
+      x += canvas.drawString(x, y, $BORDER[0], p.borderColor)
+    else:
+      x += canvas.drawString(x, y, " ")
+    # Right margin
+    discard canvas.drawString(x, y, " " * p.mx.r, p.borderColor)
+
 proc drawLineCanvas*(p: InputWidget, canvas: var Canvas, y: int, l: tuple[idx: int, ln: int] = (0, 0), curLine: bool = false) =
   let isEmptyLine = l.idx == -1
   let line = if isEmptyLine: newSeq[Rune]() elif curLine: p.curLine else: p.line(l)
@@ -221,11 +303,14 @@ proc drawLineCanvas*(p: InputWidget, canvas: var Canvas, y: int, l: tuple[idx: i
   
   if p.isEmpty and not isEmptyLine:
     x += canvas.drawString(x, y, p.ps.pmpt.toRunes.alignLeft(p.buffer.width), colorWhite(), colorDefault(), {styleItalic, styleDim})
+  elif p.mode == Masked and line.len > 0:
+    let masked = p.maskChar.repeat(line.len).toRunes.alignLeft(p.buffer.width)
+    x += canvas.drawString(x, y, masked, colorWhite())
   else:
     x += canvas.drawString(x, y, line.alignLeft(p.buffer.width), colorWhite())
   
-  # Draw rightHint if this is the active line
-  if p.rightHint.str.len > 0 and curLine:
+  # Draw rightHint if this is the active line (suppress in masked mode)
+  if p.rightHint.str.len > 0 and curLine and p.mode != Masked:
     let hintRunes = p.rightHint.str.toRunes
     let hW = hintRunes.width.int
     let hintX = p.bounds.x + p.mx.l.int + (if not p.noBorders or p.isFocused: 1 else: 0) + p.px.l.int + p.buffer.width.int - hW
@@ -244,6 +329,12 @@ proc drawLineCanvas*(p: InputWidget, canvas: var Canvas, y: int, l: tuple[idx: i
   let mr = " " * p.mx.r
   discard canvas.drawString(x, y, mr, p.borderColor)
 
+proc visibleContentHeight*(p: InputWidget): int =
+  ## Height available for text content lines (minus header, footer, and hub bar).
+  result = p.bounds.h - 2 # header + footer
+  if p.hubVisible and p.hubItems.len > 0:
+    dec result
+
 proc scrollToCursor*(p: var InputWidget) =
   # Calculate absolute Y of cursor line
   var cursorLineY = 0
@@ -253,8 +344,8 @@ proc scrollToCursor*(p: var InputWidget) =
     elif tidx == p.buffer.idx:
       cursorLineY += t.ln
       break
-  
-  let visibleHeight = p.bounds.h - 2 # Height minus header and footer
+
+  let visibleHeight = p.visibleContentHeight
   if visibleHeight <= 0: return
 
   # Ensure cursorLineY is within [scrollY, scrollY + visibleHeight - 1]
@@ -265,13 +356,13 @@ proc scrollToCursor*(p: var InputWidget) =
 
 method render*(self: InputWidget, canvas: var Canvas) =
     if not self.visible: return
-    
+
     var p = self
     p.scrollToCursor()
 
     self.drawHeadCanvas(canvas)
-    
-    let visibleHeight = self.bounds.h - 2
+
+    let visibleHeight = self.visibleContentHeight
     var currentY = self.bounds.y + 1
     var linesToSkip = self.scrollY
     var linesDrawn = 0
@@ -281,7 +372,7 @@ method render*(self: InputWidget, canvas: var Canvas) =
         if linesToSkip > 0:
           dec linesToSkip
           continue
-          
+
         if linesDrawn < visibleHeight:
           let isCur = (tidx == self.buffer.idx and ln == t.ln)
           self.drawLineCanvas(canvas, currentY, l = (tidx, ln), curLine = isCur)
@@ -290,33 +381,40 @@ method render*(self: InputWidget, canvas: var Canvas) =
         else:
           break
       if linesDrawn >= visibleHeight: break
-        
+
     # Fill remaining vertical space with empty lines that have borders
     while linesDrawn < visibleHeight:
         self.drawLineCanvas(canvas, currentY, l = (-1, -1), curLine = false)
         inc currentY
         inc linesDrawn
 
+    self.drawHubCanvas(canvas)
     self.drawFooterCanvas(canvas)
 
 method getCursor*(self: InputWidget): (int, int) =
   if not self.isFocused: return (-1, -1)
-  
+
   var p = self
   p.scrollToCursor()
-  
+
   var currentY = self.bounds.y + 1
   var absoluteLineY = 0
+  let vh = self.visibleContentHeight
   for tidx, t in self.buffer.txs:
     for ln in 0 ..< t.len:
       # Found the active line
       if tidx == self.buffer.idx and ln == t.ln:
          let relativeY = absoluteLineY - self.scrollY
-         if relativeY < 0 or relativeY >= (self.bounds.h - 2):
+         if relativeY < 0 or relativeY >= vh:
            return (-1, -1) # Out of scroll view
 
          let startX = self.bounds.x + self.mx.l.int + (if self.noBorders: 1 else: 1) + self.px.l.int
-         let cursorX = startX + t.curLineLwidthCached.int
+         let cursorX = if self.mode == Masked:
+             let runesLeft = t.curLine.len - t.rs.int
+             let maskW = self.maskChar.toRunes.width.int
+             startX + runesLeft * maskW
+           else:
+             startX + t.curLineLwidthCached.int
          return (cursorX, currentY + relativeY)
       absoluteLineY += 1
   return (-1, -1)
@@ -399,14 +497,43 @@ method resize*(p: InputWidget, w, h: int) =
   for i in 0 ..< p.buffer.txs.len:
     p.buffer.txs[i].rc.cols = bWidth
 
+const InputMinHeight* = 3
+  ## Outer-row count for a single-line input: 1 input row + top/bottom
+  ## border. Used as the floor for `desiredHeight` and as the legacy
+  ## constant in Pane sizing.
+
+method desiredHeight*(p: InputWidget): int {.base, gcsafe.} =
+  ## Preferred outer-row count for this input widget, used by the host
+  ## (e.g. `Pane.render`) when laying out the bottom input area.
+  ## Contract: must return `>= InputMinHeight`. Subclasses that support
+  ## multi-line composition (ZenInputBox) override this to grow with
+  ## content; the Pane caps the total to half the pane so a pasted
+  ## essay can't push the rest of the UI off-screen.
+  InputMinHeight
+
 method handleEvent*(self: InputWidget, ev: TuiEvent): bool =
-  if not self.isFocused: 
-    # logInfo("InputWidget: IGNORING event (not focused)")
+  # Hub bar click detection (works even when not focused for the hub area)
+  if ev.kind == Mouse and ev.down and not ev.motion and self.hubVisible and self.hubClickRanges.len > 0:
+    let mx = ev.x - 1
+    let my = ev.y - 1
+    let hubY = self.bounds.y + self.bounds.h - 2
+    if my == hubY:
+      for cr in self.hubClickRanges:
+        if mx >= cr.x1 and mx <= cr.x2:
+          if cr.id.len > 0:
+            for item in self.hubItems:
+              if item.id == cr.id and item.onClick != nil:
+                item.onClick()
+                break
+          return true
+
+  if not self.isFocused:
+    # info("InputWidget: IGNORING event (not focused)")
     return false
-  
+
   var p = self
   p.lastResponse = Response(kind: None)
-  # logInfo("InputWidget: handleEvent kind=" & $ev.kind)
+  # info("InputWidget: handleEvent kind=" & $ev.kind)
   case ev.kind
   of Key:
     if ev.str.len == 0: return false
@@ -462,7 +589,17 @@ method handleEvent*(self: InputWidget, ev: TuiEvent): bool =
       p.escSeqHandler(ev.esq)
       return true
   of Paste:
-    p.renderInsert(ev.str.toRunes)
+    # Detect file/dir drop from paste
+    let detected = detectFileDrop(ev.str)
+    if detected.kind == FileDrop:
+      # Insert the path as text — parent components can intercept FileDrop before it reaches here
+      p.renderInsert(detected.path.toRunes)
+    else:
+      p.renderInsert(ev.str.toRunes)
+    return true
+  of FileDrop:
+    # Direct FileDrop event — insert path as text
+    p.renderInsert(ev.path.toRunes)
     return true
   else: discard
   return false

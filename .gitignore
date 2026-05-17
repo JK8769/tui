@@ -29,6 +29,7 @@ nimble.paths
 
 # Test binaries (no extension = compiled test)
 tests/test_arrow_keys
+tests/test_components
 tests/test_delete_bug
 tests/test_double_esc
 tests/test_engine_logic
@@ -36,3 +37,9 @@ tests/test_paste
 tests/test_render
 tests/test_utf8
 tests/test_state.json
+
+# Stray built binaries (no extension = compiled .nim file)
+src/tui/input
+src/tui/canvas
+src/tui/engine
+src/tui/colors

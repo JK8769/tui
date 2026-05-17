@@ -19,6 +19,7 @@ type
     isFocusable*: bool
     id*: int32
     idStr*: string
+    typeName*: string  ## Runtime type name for DevTools inspector
     
     # Layout Props (Legacy/Mix)
     padding*: Spacing

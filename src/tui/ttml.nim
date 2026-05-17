@@ -1,5 +1,5 @@
-import std/[xmltree, xmlparser, strutils, strtabs, tables, streams]
-import tui/[component, layout_buju, pane, canvas]
+import std/[xmltree, xmlparser, strutils, strtabs, tables, streams, sequtils]
+import tui/[component, layout_buju, pane, table, log, split_layout, banner, select_list, input, launcher, terms]
 
 type
   ComponentFactory* = proc(attrs: StringTableRef, children: seq[Component]): Component {.gcsafe.}
@@ -19,15 +19,90 @@ proc registerTag*(name: string, factory: ComponentFactory) =
 # --- CSS / Class Parsing Utils ---
 
 proc parseDimension(val: string): float32 =
-  # Supports "10", "10%", "auto" (0)
-  # For now, just integer or 0
   if val == "auto" or val == "": return 0.0
   try: return parseFloat(val)
   except: return 0.0
 
-# applyClasses was unused and broken. Removed.
+proc applySpacingClasses*(comp: Component, classes: string) =
+  ## Parse Tailwind-like spacing, border, and position classes onto a Component.
+  let parts = classes.splitWhitespace()
+  for p in parts:
+    if p.startsWith("border"): comp.hasBorder = true
+    elif p == "absolute": comp.position = PosAbsolute
+    elif p == "relative": comp.position = PosRelative
+    elif p.startsWith("p"):
+      try:
+        if p.startsWith("p-"):
+          let v = parseInt(p[2..^1])
+          comp.padding = Spacing(top: v, right: v, bottom: v, left: v)
+        elif p.startsWith("px-"):
+          let v = parseInt(p[3..^1])
+          comp.padding.left = v; comp.padding.right = v
+        elif p.startsWith("py-"):
+          let v = parseInt(p[3..^1])
+          comp.padding.top = v; comp.padding.bottom = v
+        elif p.startsWith("pl-"): comp.padding.left = parseInt(p[3..^1])
+        elif p.startsWith("pr-"): comp.padding.right = parseInt(p[3..^1])
+        elif p.startsWith("pt-"): comp.padding.top = parseInt(p[3..^1])
+        elif p.startsWith("pb-"): comp.padding.bottom = parseInt(p[3..^1])
+      except: discard
+    elif p.startsWith("m"):
+      try:
+        if p.startsWith("m-"):
+          let v = parseInt(p[2..^1])
+          comp.margin = Spacing(top: v, right: v, bottom: v, left: v)
+        elif p.startsWith("mx-"):
+          let v = parseInt(p[3..^1])
+          comp.margin.left = v; comp.margin.right = v
+        elif p.startsWith("my-"):
+          let v = parseInt(p[3..^1])
+          comp.margin.top = v; comp.margin.bottom = v
+        elif p.startsWith("ml-"): comp.margin.left = parseInt(p[3..^1])
+        elif p.startsWith("mr-"): comp.margin.right = parseInt(p[3..^1])
+        elif p.startsWith("mt-"): comp.margin.top = parseInt(p[3..^1])
+        elif p.startsWith("mb-"): comp.margin.bottom = parseInt(p[3..^1])
+      except: discard
 
-# --- TTML Parsing ---
+proc applyLayoutClasses*(layout: BujuLayout, nid: NodeID, classes: string) =
+  ## Parse justify-* and items-* classes onto a Buju node.
+  let parts = classes.splitWhitespace()
+  for p in parts:
+    if p.startsWith("justify-"):
+      case p
+      of "justify-start": layout.setMainAlign(nid, MainAxisAlignStart)
+      of "justify-center": layout.setMainAlign(nid, MainAxisAlignMiddle)
+      of "justify-end": layout.setMainAlign(nid, MainAxisAlignEnd)
+      of "justify-between": layout.setMainAlign(nid, MainAxisAlignSpaceBetween)
+      of "justify-around": layout.setMainAlign(nid, MainAxisAlignSpaceAround)
+      of "justify-even": layout.setMainAlign(nid, MainAxisAlignSpaceEvenly)
+      else: discard
+    elif p.startsWith("items-"):
+      case p
+      of "items-start": layout.setCrossAlign(nid, CrossAxisAlignStart)
+      of "items-center": layout.setCrossAlign(nid, CrossAxisAlignMiddle)
+      of "items-end": layout.setCrossAlign(nid, CrossAxisAlignEnd)
+      of "items-stretch": layout.setCrossAlign(nid, CrossAxisAlignStretch)
+      else: discard
+
+proc parseSizeClasses*(classes: string): (float32, float32) =
+  ## Parse w-/h- size classes. Returns (width, height) where 0 = auto/flex.
+  var w: float32 = 0.0
+  var h: float32 = 0.0
+  let parts = classes.splitWhitespace()
+  for p in parts:
+    if p.startsWith("w-"):
+      try: w = parseFloat(p[2..^1])
+      except: discard
+    elif p.startsWith("w") and p.len > 1 and p[1].isDigit:
+      try: w = parseFloat(p[1..^1])
+      except: discard
+    elif p.startsWith("h-"):
+      try: h = parseFloat(p[2..^1])
+      except: discard
+    elif p.startsWith("h") and p.len > 1 and p[1].isDigit:
+      try: h = parseFloat(p[1..^1])
+      except: discard
+  return (w, h)
 
 # --- TTML Parsing ---
 
@@ -59,81 +134,17 @@ proc resolveComponent(node: XmlNode): Component =
         if node.attrs != nil:
              let attrs = node.attrs
              if attrs.hasKey("id"): bl.idStr = attrs["id"]
-             # Size
-             if attrs.hasKey("w"): 
+             if attrs.hasKey("w"):
                  try: bl.bounds.w = parseInt(attrs["w"])
                  except: discard
-             if attrs.hasKey("h"): 
+             if attrs.hasKey("h"):
                  try: bl.bounds.h = parseInt(attrs["h"])
                  except: discard
-                 
-             if attrs.hasKey("class"):
-                 let parts = attrs["class"].splitWhitespace()
-                 for p in parts:
-                     # Sizing on the component itself? 
-                     # BujuLayout needs explicit w/h if it's a root or fixed.
-                     # Inside a parent layout, the parent sets the size. 
-                     # But we store it in bounds just in case.
-                     if p.startsWith("border"): bl.hasBorder = true
-                     elif p == "absolute": bl.position = PosAbsolute
-                     elif p == "relative": bl.position = PosRelative
-                     
-                     # Padding
-                     elif p.startsWith("p"):
-                         try:
-                             if p.startsWith("p-"): 
-                                 let v = parseInt(p[2..^1])
-                                 bl.padding = Spacing(top: v, right: v, bottom: v, left: v)
-                             elif p.startsWith("px-"):
-                                 let v = parseInt(p[3..^1])
-                                 bl.padding.left = v; bl.padding.right = v
-                             elif p.startsWith("py-"):
-                                 let v = parseInt(p[3..^1])
-                                 bl.padding.top = v; bl.padding.bottom = v
-                             elif p.startsWith("pl-"): bl.padding.left = parseInt(p[3..^1])
-                             elif p.startsWith("pr-"): bl.padding.right = parseInt(p[3..^1])
-                             elif p.startsWith("pt-"): bl.padding.top = parseInt(p[3..^1])
-                             elif p.startsWith("pb-"): bl.padding.bottom = parseInt(p[3..^1])
-                         except: discard
-                         
-                     # Margin
-                     elif p.startsWith("m"):
-                         try:
-                             if p.startsWith("m-"): 
-                                 let v = parseInt(p[2..^1])
-                                 bl.margin = Spacing(top: v, right: v, bottom: v, left: v)
-                             elif p.startsWith("mx-"):
-                                 let v = parseInt(p[3..^1])
-                                 bl.margin.left = v; bl.margin.right = v
-                             elif p.startsWith("my-"):
-                                 let v = parseInt(p[3..^1])
-                                 bl.margin.top = v; bl.margin.bottom = v
-                             elif p.startsWith("ml-"): bl.margin.left = parseInt(p[3..^1])
-                             elif p.startsWith("mr-"): bl.margin.right = parseInt(p[3..^1])
-                             elif p.startsWith("mt-"): bl.margin.top = parseInt(p[3..^1])
-                             elif p.startsWith("mb-"): bl.margin.bottom = parseInt(p[3..^1])
-                         except: discard
 
-                     # Justify/Items? 
-                     # BujuLayout uses ctx.root for this.
-                     # We need to apply these to bl.ctx.setMainAxisAlign(bl.root, ...)
-                     # reuse logic?
-                     elif p.startsWith("justify-"):
-                         case p
-                         of "justify-start": bl.ctx.setMainAxisAlign(bl.root, MainAxisAlignStart)
-                         of "justify-center": bl.ctx.setMainAxisAlign(bl.root, MainAxisAlignMiddle)
-                         of "justify-end": bl.ctx.setMainAxisAlign(bl.root, MainAxisAlignEnd)
-                         of "justify-between": bl.ctx.setMainAxisAlign(bl.root, MainAxisAlignSpaceBetween)
-                         of "justify-around": bl.ctx.setMainAxisAlign(bl.root, MainAxisAlignSpaceAround)
-                         of "justify-even": bl.ctx.setMainAxisAlign(bl.root, MainAxisAlignSpaceEvenly)
-                         else: discard
-                     elif p.startsWith("items-"):
-                         case p
-                         of "items-start": bl.ctx.setCrossAxisAlign(bl.root, CrossAxisAlignStart)
-                         of "items-center": bl.ctx.setCrossAxisAlign(bl.root, CrossAxisAlignMiddle)
-                         of "items-end": bl.ctx.setCrossAxisAlign(bl.root, CrossAxisAlignEnd)
-                         of "items-stretch": bl.ctx.setCrossAxisAlign(bl.root, CrossAxisAlignStretch)
-                         else: discard
+             if attrs.hasKey("class"):
+                 let cls = attrs["class"]
+                 applySpacingClasses(bl, cls)
+                 applyLayoutClasses(bl, bl.root, cls)
 
         # Walk children and attach to `bl`
         for child in node:
@@ -171,61 +182,29 @@ proc parseNode(node: XmlNode, layout: BujuLayout, parentID: NodeID) =
         let lType = if tag == "Row": LayoutRow else: LayoutColumn
         let nid = layout.addChild(parentID, nil, lType)
         
-        # Parse Sizing (w/h)
+        # Parse Sizing
         var w: float32 = 0.0
         var h: float32 = 0.0
         if attrs != nil:
-             # Basic attributes
-             if attrs.hasKey("width"): 
-                 try: w = parseDimension(attrs["width"]) 
+             if attrs.hasKey("width"):
+                 try: w = parseDimension(attrs["width"])
                  except: discard
-             if attrs.hasKey("w"): 
-                 try: w = parseDimension(attrs["w"]) 
+             if attrs.hasKey("w"):
+                 try: w = parseDimension(attrs["w"])
                  except: discard
-             if attrs.hasKey("height"): 
-                 try: h = parseDimension(attrs["height"]) 
+             if attrs.hasKey("height"):
+                 try: h = parseDimension(attrs["height"])
                  except: discard
-             if attrs.hasKey("h"): 
-                 try: h = parseDimension(attrs["h"]) 
+             if attrs.hasKey("h"):
+                 try: h = parseDimension(attrs["h"])
                  except: discard
-             
-             # Class parsing
+
              if attrs.hasKey("class"):
-                 let parts = attrs["class"].splitWhitespace()
-                 for p in parts:
-                     if p.startsWith("w-"): 
-                         try: w = parseFloat(p[2..^1]) 
-                         except: discard
-                     elif p.startsWith("w"): 
-                         try: w = parseFloat(p[1..^1]) 
-                         except: discard
-                     elif p.startsWith("h-"): 
-                         try: h = parseFloat(p[2..^1]) 
-                         except: discard
-                     elif p.startsWith("h"): 
-                         try: h = parseFloat(p[1..^1]) 
-                         except: discard
-                     
-                     # Flex / Alignment for Buju
-                     # justify-* -> MainAxisAlign
-                     elif p.startsWith("justify-"):
-                         case p
-                         of "justify-start": layout.setMainAlign(nid, MainAxisAlignStart)
-                         of "justify-center": layout.setMainAlign(nid, MainAxisAlignMiddle)
-                         of "justify-end": layout.setMainAlign(nid, MainAxisAlignEnd)
-                         of "justify-between": layout.setMainAlign(nid, MainAxisAlignSpaceBetween)
-                         of "justify-around": layout.setMainAlign(nid, MainAxisAlignSpaceAround)
-                         of "justify-even": layout.setMainAlign(nid, MainAxisAlignSpaceEvenly)
-                         else: discard
-                     
-                     # items-* -> CrossAxisAlign
-                     elif p.startsWith("items-"):
-                         case p
-                         of "items-start": layout.setCrossAlign(nid, CrossAxisAlignStart)
-                         of "items-center": layout.setCrossAlign(nid, CrossAxisAlignMiddle)
-                         of "items-end": layout.setCrossAlign(nid, CrossAxisAlignEnd)
-                         of "items-stretch": layout.setCrossAlign(nid, CrossAxisAlignStretch)
-                         else: discard
+                 let cls = attrs["class"]
+                 let (cw, ch) = parseSizeClasses(cls)
+                 if cw != 0.0: w = cw
+                 if ch != 0.0: h = ch
+                 applyLayoutClasses(layout, nid, cls)
 
         layout.setSize(nid, w, h)
         
@@ -242,98 +221,24 @@ proc parseNode(node: XmlNode, layout: BujuLayout, parentID: NodeID) =
         if comp != nil:
             let nid = layout.addChild(parentID, comp)
             
-            # Sizing logic for the Buju Node wrapping this component
-            # Should match the component's requested size or 0 (auto)
-            # If attrs has w/h, apply it to the Buju Node too.
+            # Sizing and style for the Buju Node wrapping this component
             var w: float32 = 0.0
             var h: float32 = 0.0
             if attrs != nil:
-                 if attrs.hasKey("w"): 
-                     try: w = parseDimension(attrs["w"]) 
+                 if attrs.hasKey("w"):
+                     try: w = parseDimension(attrs["w"])
                      except: discard
-                 if attrs.hasKey("h"): 
-                     try: h = parseDimension(attrs["h"]) 
+                 if attrs.hasKey("h"):
+                     try: h = parseDimension(attrs["h"])
                      except: discard
                  if attrs.hasKey("class"):
-                     let parts = attrs["class"].splitWhitespace()
-                     for p in parts:
-                         if p.startsWith("w-"): 
-                             try: w = parseFloat(p[2..^1]) 
-                             except: discard
-                         elif p.startsWith("w"): 
-                             try: w = parseFloat(p[1..^1]) 
-                             except: discard
-                         elif p.startsWith("h-"): 
-                             try: h = parseFloat(p[2..^1]) 
-                             except: discard
-                         elif p.startsWith("h"): 
-                             try: h = parseFloat(p[1..^1]) 
-                             except: discard
-                         
-                         # Position
-                         elif p == "absolute": comp.position = PosAbsolute
-                         elif p == "relative": comp.position = PosRelative
-                         
-                         # Border
-                         elif p.startsWith("border"): comp.hasBorder = true
-                         
-                         # Padding (p-1, px-2, py-2, pl-1 etc)
-                         elif p.startsWith("p"):
-                             try:
-                                 if p.startsWith("p-"): 
-                                     let v = parseInt(p[2..^1])
-                                     comp.padding = Spacing(top: v, right: v, bottom: v, left: v)
-                                 elif p.startsWith("px-"):
-                                     let v = parseInt(p[3..^1])
-                                     comp.padding.left = v; comp.padding.right = v
-                                 elif p.startsWith("py-"):
-                                     let v = parseInt(p[3..^1])
-                                     comp.padding.top = v; comp.padding.bottom = v
-                                 elif p.startsWith("pl-"): comp.padding.left = parseInt(p[3..^1])
-                                 elif p.startsWith("pr-"): comp.padding.right = parseInt(p[3..^1])
-                                 elif p.startsWith("pt-"): comp.padding.top = parseInt(p[3..^1])
-                                 elif p.startsWith("pb-"): comp.padding.bottom = parseInt(p[3..^1])
-                             except: discard
+                     let cls = attrs["class"]
+                     let (cw, ch) = parseSizeClasses(cls)
+                     if cw != 0.0: w = cw
+                     if ch != 0.0: h = ch
+                     applySpacingClasses(comp, cls)
+                     applyLayoutClasses(layout, nid, cls)
 
-                         # Margin (m-1, mx-2, my-2, ml-1 etc)
-                         elif p.startsWith("m"):
-                             try:
-                                 if p.startsWith("m-"): 
-                                     let v = parseInt(p[2..^1])
-                                     comp.margin = Spacing(top: v, right: v, bottom: v, left: v)
-                                 elif p.startsWith("mx-"):
-                                     let v = parseInt(p[3..^1])
-                                     comp.margin.left = v; comp.margin.right = v
-                                 elif p.startsWith("my-"):
-                                     let v = parseInt(p[3..^1])
-                                     comp.margin.top = v; comp.margin.bottom = v
-                                 elif p.startsWith("ml-"): comp.margin.left = parseInt(p[3..^1])
-                                 elif p.startsWith("mr-"): comp.margin.right = parseInt(p[3..^1])
-                                 elif p.startsWith("mt-"): comp.margin.top = parseInt(p[3..^1])
-                                 elif p.startsWith("mb-"): comp.margin.bottom = parseInt(p[3..^1])
-                             except: discard
-
-                         # Flex / Alignment for Buju
-                         # justify-* -> MainAxisAlign
-                         elif p.startsWith("justify-"):
-                             case p
-                             of "justify-start": layout.setMainAlign(nid, MainAxisAlignStart)
-                             of "justify-center": layout.setMainAlign(nid, MainAxisAlignMiddle)
-                             of "justify-end": layout.setMainAlign(nid, MainAxisAlignEnd)
-                             of "justify-between": layout.setMainAlign(nid, MainAxisAlignSpaceBetween)
-                             of "justify-around": layout.setMainAlign(nid, MainAxisAlignSpaceAround)
-                             of "justify-even": layout.setMainAlign(nid, MainAxisAlignSpaceEvenly)
-                             else: discard
-                         
-                         # items-* -> CrossAxisAlign
-                         elif p.startsWith("items-"):
-                             case p
-                             of "items-start": layout.setCrossAlign(nid, CrossAxisAlignStart)
-                             of "items-center": layout.setCrossAlign(nid, CrossAxisAlignMiddle)
-                             of "items-end": layout.setCrossAlign(nid, CrossAxisAlignEnd)
-                             of "items-stretch": layout.setCrossAlign(nid, CrossAxisAlignStretch)
-                             else: discard
-             
             layout.setSize(nid, w, h)
 
 # --- Unified API ---
@@ -435,8 +340,92 @@ proc registerStandardComponents*() =
                 return newPane(0, 0, 0, 0, title, bl)
         
         # Case 2: Standard Pane (Single Child)
-        let child = if children.len > 0: children[0] else: nil 
+        let child = if children.len > 0: children[0] else: nil
         return newPane(0, 0, 0, 0, title, child)
+    )
+
+    # <Table columns="Name,Status,Ops" />
+    registerTag("Table", proc(attrs: StringTableRef, children: seq[Component]): Component =
+        var columns: seq[string] = @[]
+        if attrs != nil and attrs.hasKey("columns"):
+            columns = attrs["columns"].split(",").mapIt(it.strip())
+        return newTableComponent(columns)
+    )
+
+    # <Log maxLines="200" />
+    registerTag("Log", proc(attrs: StringTableRef, children: seq[Component]): Component =
+        var maxLines = 200
+        if attrs != nil and attrs.hasKey("maxLines"):
+            try: maxLines = parseInt(attrs["maxLines"])
+            except: discard
+        return newLogComponent(maxLines)
+    )
+
+    # <Banner text="HELLO" emoji="🚀" />
+    registerTag("Banner", proc(attrs: StringTableRef, children: seq[Component]): Component =
+        var text = ""; var emoji = ""
+        if attrs != nil:
+            if attrs.hasKey("text"): text = attrs["text"]
+            if attrs.hasKey("emoji"): emoji = attrs["emoji"]
+        let b = newBannerComponent(0, 0, 0, 0, text)
+        if emoji.len > 0: b.emoji = emoji
+        if attrs != nil and attrs.hasKey("showDemo"):
+            b.showDemo = attrs["showDemo"] == "true"
+        return b
+    )
+
+    # <SelectList items="shell,settings,code" label="Recently Used" orientation="horizontal" />
+    registerTag("SelectList", proc(attrs: StringTableRef, children: seq[Component]): Component =
+        var items: seq[string] = @[]
+        var orient = ListHorizontal
+        var label = ""
+        if attrs != nil:
+            if attrs.hasKey("items"):
+                items = attrs["items"].split(",").mapIt(it.strip())
+            if attrs.hasKey("label"): label = attrs["label"]
+            if attrs.hasKey("orientation"):
+                if attrs["orientation"] == "vertical": orient = ListVertical
+        let sl = newSelectList(items, orient)
+        sl.label = label
+        if attrs != nil and attrs.hasKey("centered"):
+            sl.centered = attrs["centered"] == "true"
+        return sl
+    )
+
+    # <Launcher label="Recently Used" items="shell,settings,code" />
+    registerTag("Launcher", proc(attrs: StringTableRef, children: seq[Component]): Component =
+        var items: seq[string] = @[]
+        var label = ""
+        if attrs != nil:
+            if attrs.hasKey("items"):
+                items = attrs["items"].split(",").mapIt(it.strip())
+            if attrs.hasKey("label"): label = attrs["label"]
+        let ps = (tag: ">", pmpt: "", icons: newSeq[string]())
+        let footer = (sl: newSeq[TString](), ml: newSeq[TString](), ac: newSeq[TString]())
+        let iw = newInputWidget(@[], footer, ps, noBorders = true)
+        let l = newLauncher(iw, items, label)
+        # If a Banner child was provided, use it as header
+        for child in children:
+            if child of BannerComponent:
+                l.header = child
+                break
+        return l
+    )
+
+    # <Split orientation="horizontal" ratio="0.5"> ... </Split>
+    registerTag("Split", proc(attrs: StringTableRef, children: seq[Component]): Component =
+        var orient = Horizontal
+        var ratio = 0.5
+        if attrs != nil:
+            if attrs.hasKey("orientation"):
+                if attrs["orientation"] == "vertical": orient = Vertical
+            if attrs.hasKey("ratio"):
+                try: ratio = parseFloat(attrs["ratio"])
+                except: discard
+        let sl = newSplitLayout(0, 0, 0, 0, orient, ratio)
+        if children.len > 0: sl.childA = children[0]
+        if children.len > 1: sl.childB = children[1]
+        return sl
     )
 
 # --- Utilities ---

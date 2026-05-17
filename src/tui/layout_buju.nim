@@ -11,12 +11,15 @@ type
     nodeMap*: Table[NodeID, Component] # Map Buju Node -> Zen Component
     showSeparator*: bool
     toggleIcon*: string 
-    onToggle*: proc() {.closure, gcsafe.}
+    onToggle*: proc() {.closure, gcsafe.}       ## Left-click separator dot
+    onToggleRight*: proc() {.closure, gcsafe.}  ## Right-click separator dot
+    onToggleMiddle*: proc() {.closure, gcsafe.}  ## Middle-click separator dot
     dragNode*: NodeID
     dragAxis*: Layout
     isDragging*: bool
     isHoveringSeparator*: bool
     splitOffset*: int # Optional override for toggle icon X position (-1 to disable)
+    minPaneWidth*: int # Minimum pane width during drag (default 30)
     
 proc newBujuLayout*(x, y, w, h: int): BujuLayout =
   result = BujuLayout(
@@ -31,7 +34,8 @@ proc newBujuLayout*(x, y, w, h: int): BujuLayout =
     dragNode: NodeID.NIL,
     dragAxis: LayoutFree,
     isDragging: false,
-    splitOffset: -1
+    splitOffset: -1,
+    minPaneWidth: 30
   )
   # Initialize Context and Root
   result.ctx = Context()
@@ -151,7 +155,7 @@ method render*(self: BujuLayout, canvas: var Canvas) =
         drawSeps(self.ctx, self.root, rl, canvas, bx, by, self.nodeMap)
 
   # 5. Draw Toggle Icon
-  if self.toggleIcon != "" and self.onToggle != nil:
+  if self.toggleIcon != "" and (self.onToggle != nil or self.onToggleRight != nil):
     var x = self.bounds.x + (self.bounds.w div 2)
     
     if self.splitOffset >= 0:
@@ -179,6 +183,7 @@ proc addChild*(self: BujuLayout, parentID: NodeID, child: Component = nil, layou
   
   if child != nil:
     child.id = int32(nid)
+    child.parent = self
     self.nodeMap[nid] = child
     if child notin self.children:
       self.children.add(child)
@@ -186,6 +191,7 @@ proc addChild*(self: BujuLayout, parentID: NodeID, child: Component = nil, layou
 
 proc setComponent*(self: BujuLayout, nid: NodeID, comp: Component) =
   if nid.isNil: return
+  comp.parent = self
   self.nodeMap[nid] = comp
   if comp notin self.children:
     self.children.add(comp)
@@ -245,6 +251,28 @@ proc setNodeSize*(self: BujuLayout, node: Component or NodeID or int32, w, h: fl
 proc setSize*(self: BujuLayout, node: Component or NodeID or int32, w, h: float or float32 or int) =
   self.setNodeSize(node, w, h)
 
+method resize*(self: BujuLayout, w, h: int) =
+  procCall component.Component(self).resize(w, h)
+  # Recompute layout and propagate to children immediately
+  var bx = self.bounds.x
+  var by = self.bounds.y
+  var bw = w
+  var bh = h
+  if self.hasBorder:
+    bx += 1; by += 1; bw -= 2; bh -= 2
+  bx += self.padding.left
+  by += self.padding.top
+  bw -= (self.padding.left + self.padding.right)
+  bh -= (self.padding.top + self.padding.bottom)
+  if bw <= 0 or bh <= 0: return
+  self.ctx.setSize(self.root, [float32(bw), float32(bh)])
+  self.ctx.compute(self.root)
+  for nid, comp in self.nodeMap:
+    let rect = self.ctx.computed(nid)
+    comp.bounds.x = int(rect[0]) + bx
+    comp.bounds.y = int(rect[1]) + by
+    comp.resize(int(rect[2]), int(rect[3]))
+
 method handleEvent*(self: BujuLayout, ev: TuiEvent): bool =
   var wasHovering = false
   if ev.kind == Mouse:
@@ -296,7 +324,7 @@ method handleEvent*(self: BujuLayout, ev: TuiEvent): bool =
     
     if ev.down:
       # 2. Check Toggle Icon (Prioritize over dragging)
-      if self.toggleIcon != "" and self.onToggle != nil:
+      if self.toggleIcon != "" and (self.onToggle != nil or self.onToggleRight != nil):
         if my == self.bounds.y:
           var tx = self.bounds.x + (self.bounds.w div 2)
           
@@ -314,7 +342,13 @@ method handleEvent*(self: BujuLayout, ev: TuiEvent): bool =
                   first = false
           
           if abs(mx - tx) <= 1:
-            self.onToggle()
+            self.isDragging = false  # Toggle, not drag
+            if ev.button == 1 and self.onToggleMiddle != nil:
+              self.onToggleMiddle()
+            elif ev.button == 2 and self.onToggleRight != nil:
+              self.onToggleRight()
+            elif ev.button == 0 and self.onToggle != nil:
+              self.onToggle()
             return true
 
       if not self.isDragging:
@@ -327,7 +361,9 @@ method handleEvent*(self: BujuLayout, ev: TuiEvent): bool =
         if self.dragAxis == LayoutRow:
           let rect = self.ctx.computed(self.dragNode)
           let newW = mx - self.bounds.x - int(rect[0])
-          if newW > 5:
+          let minW = max(5, self.minPaneWidth)
+          let rightW = self.bounds.w - (int(rect[0]) + newW)
+          if newW >= minW and rightW >= minW:
             self.setNodeSize(self.dragNode, newW, 0) # 0 means flex height/keep current
             return true
         elif self.dragAxis == LayoutColumn:

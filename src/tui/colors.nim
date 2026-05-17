@@ -47,16 +47,19 @@ proc ansi*(c: TuiColor, isBg: bool): string =
     return prefix & ";2;" & $c.r & ";" & $c.g & ";" & $c.b
 
 proc stylesToAnsi*(styles: set[Style]): string =
-  var res: seq[string] = @[]
-  if styleBright in styles: res.add("1")
-  if styleDim in styles: res.add("2")
-  if styleItalic in styles: res.add("3")
-  if styleUnderscore in styles: res.add("4")
-  if styleBlink in styles: res.add("5")
-  if styleReverse in styles: res.add("7")
-  if styleHidden in styles: res.add("8")
-  if styleStrikethrough in styles: res.add("9")
-  return res.join(";")
+  # Build directly without seq allocation
+  for s in styles:
+    if result.len > 0: result.add(';')
+    case s
+    of styleBright: result.add('1')
+    of styleDim: result.add('2')
+    of styleItalic: result.add('3')
+    of styleUnderscore: result.add('4')
+    of styleBlink: result.add('5')
+    of styleReverse: result.add('7')
+    of styleHidden: result.add('8')
+    of styleStrikethrough: result.add('9')
+    else: discard
 
 proc `==`*(a, b: TuiColor): bool =
   if a.kind != b.kind: return false
