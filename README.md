@@ -1,6 +1,15 @@
 # tui
 
-A terminal UI framework for Nim. Components, layout, theming, and diff-based rendering.
+The terminal renderer for [TTML](https://github.com/JK8769/ttml).
+Component implementations for every standard tag, layout engine,
+canvas painting, terminal I/O, and a growing set of extension widgets
+(`<ContextMenu>`, `<SelectList>`, etc.) exposed via the `spec/` layer
+so producers can use them without linking renderer code.
+
+See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the package layout
+(`runtime/`, `components/`, `spec/`, `hosts/term/`), the spec /
+renderer split that happened when ttml@v0.3 extracted pure spec, and
+the contract every extension widget must satisfy.
 
 ## Features
 
@@ -84,24 +93,48 @@ resize(w, h)       — adapt to new dimensions
 
 ## TTML Example
 
+Modern usage routes through the standalone
+[ttml](https://github.com/JK8769/ttml) package for parsing + tree
+construction, and tui for the renderer:
+
 ```nim
-import tui/ttml
+import ttml/[types, parser, build]
+import tui/runtime               # Component, Registry
+import tui/components/[box, text, rule, context_menu]  # whichever tags you need
 
-registerStandardComponents()
+# Build a registry, register the tags your TTML uses.
+let reg = newRegistry()
+reg.registerBoxComponents()
+reg.registerTextComponents()
+reg.registerRuleComponents()
+reg.registerContextMenuComponents()    # extension tag
 
-let layout = parseTtml("""
-  <Layout>
-    <Pane split="vertical">
-      <Pane title="Left">
-        <!-- your component here -->
-      </Pane>
-      <Pane title="Right">
-        <!-- your component here -->
-      </Pane>
-    </Pane>
-  </Layout>
+# Construct a TTML tree either from a string (parser):
+let parsed = parseDoc("""
+  <Box class="flex-col">
+    <Text content="Pick:"/>
+    <ContextMenu items="solar,corp,demo" idPrefix="template-"/>
+  </Box>
 """)
+
+# … or via the typed builder DSL:
+let built = buildTtml:
+  Box(class = flexCol):
+    Text("Pick:")
+    Rule(h = 1)
+
+# Materialize into Components (the renderable tree):
+let root = reg.build(parsed)
+# Host now sets root.rect and calls render(root, ctx) per frame.
 ```
+
+### Legacy `tui/ttml.nim` (deprecated)
+
+There is still a `tui/ttml.nim` module with its own `parseTtml` /
+`registerStandardComponents` / `findComponent`. It predates the
+spec/renderer split and is used only by zen's startup chrome at this
+point. **Don't use it in new code** — go through the standalone
+`ttml` package as shown above.
 
 ## Requirements
 
